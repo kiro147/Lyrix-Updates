@@ -7,7 +7,7 @@ app=Flask(__name__)
 app.config['MAX_CONTENT_LENGTH']=400000
 SHARED=True
 @app.get('/health')
-def health():return jsonify(service='lyrix-social',shared=SHARED,version='9.19')
+def health():return jsonify(service='lyrix-social',shared=SHARED,version='9.28')
 from contextlib import contextmanager
 DB=os.environ['DATABASE_URL']
 class Row(dict):
@@ -306,6 +306,59 @@ with db() as c:
  for table in ('users','friends','rooms','members','owner_identity','discord_states','oauth95'):
   c.execute(f'ALTER TABLE {table} ENABLE ROW LEVEL SECURITY')
   c.execute(f'REVOKE ALL ON TABLE {table} FROM PUBLIC, anon, authenticated')
+
+
+# Each device publishes an independent snapshot only after explicit opt-in.
+with db() as c:
+ c.execute("CREATE TABLE IF NOT EXISTS listening_snapshots (name CITEXT REFERENCES users(name) ON DELETE CASCADE, device TEXT, history JSONB NOT NULL, seconds DOUBLE PRECISION NOT NULL, sessions INTEGER NOT NULL, PRIMARY KEY(name,device))")
+ c.execute('ALTER TABLE listening_snapshots ENABLE ROW LEVEL SECURITY')
+ c.execute('REVOKE ALL ON TABLE listening_snapshots FROM PUBLIC, anon, authenticated')
+
+def clean_history(items):
+ import math
+ if not isinstance(items,list):return []
+ out=[]
+ for x in items[-5000:]:
+  if not isinstance(x,dict):continue
+  song=str(x.get('song',''))[:300];artist=str(x.get('artist',''))[:300]
+  if not song or artist.strip().casefold() in ('dj x','spotify dj'):continue
+  try:t=float(x.get('time',0))
+  except (ValueError,TypeError):continue
+  if not math.isfinite(t) or not 0<t<=time.time()+300:continue
+  out.append(dict(song=song,artist=artist,time=t))
+ return out
+
+@app.post('/listening-history')
+def listening_history():
+ from psycopg.types.json import Jsonb
+ import math
+ request.max_content_length=8000000
+ d=request.get_json();device=str(d.get('device',''))
+ if not re.fullmatch('[a-f0-9]{32}',device):abort(400,description='Invalid device identifier.')
+ with db() as c:
+  n=me(c)
+  if d.get('share') is not True:
+   c.execute('DELETE FROM listening_snapshots WHERE name=? AND device=?',(n,device));return jsonify(ok=True)
+  c.execute('SELECT name FROM users WHERE name=? FOR UPDATE',(n,))
+  if not c.execute('SELECT 1 FROM listening_snapshots WHERE name=? AND device=?',(n,device)).fetchone() and c.execute('SELECT count(*) FROM listening_snapshots WHERE name=?',(n,)).fetchone()[0]>=8:abort(400,description='Listening history device limit reached.')
+  h=clean_history(d.get('history'))
+  try:seconds=float(d.get('seconds',0));sessions=int(d.get('sessions',0))
+  except (ValueError,TypeError,OverflowError):abort(400,description='Invalid listening totals.')
+  if not math.isfinite(seconds):abort(400,description='Invalid listening totals.')
+  c.execute('INSERT INTO listening_snapshots(name,device,history,seconds,sessions) VALUES(?,?,?,?,?) ON CONFLICT(name,device) DO UPDATE SET history=EXCLUDED.history,seconds=EXCLUDED.seconds,sessions=EXCLUDED.sessions',(n,device,Jsonb(h),max(0,min(seconds,3155760000)),max(0,min(sessions,10000000))))
+ return jsonify(ok=True)
+
+@app.get('/profile')
+def shared_profile():
+ from collections import Counter
+ with db() as c:
+  viewer=me(c);u=c.execute('SELECT * FROM users WHERE name=?',(request.args.get('name','')[:24],)).fetchone()
+  if not u:abort(404,description='Profile not found.')
+  n=u['name'];rows=c.execute('SELECT history,seconds,sessions FROM listening_snapshots WHERE name=?',(n,)).fetchall()
+  unique={ (x['song'],x['artist'],x['time']):x for r in rows for x in clean_history(r['history']) }
+  h=sorted(unique.values(),key=lambda x:x['time']);counts=Counter((x['song'],x['artist']) for x in h)
+  friends=c.execute('SELECT count(*) FROM friends WHERE accepted=1 AND (a=? OR b=?)',(n,n)).fetchone()[0]
+  return jsonify(dict(public(u),history_shared=bool(rows),songs_played=len(h),seconds=sum(r['seconds'] for r in rows),sessions=sum(r['sessions'] for r in rows),friends=friends,top=[dict(song=k[0],artist=k[1],plays=v) for k,v in counts.most_common(10)],recent=h[-10:][::-1]))
 
 if __name__=='__main__':
  import threading
