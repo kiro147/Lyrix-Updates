@@ -7,7 +7,12 @@ app=Flask(__name__)
 app.config['MAX_CONTENT_LENGTH']=400000
 SHARED=True
 @app.get('/health')
-def health():return jsonify(service='lyrix-social',shared=SHARED,version='9.28')
+def health():
+ return jsonify(service='lyrix-social',shared=SHARED,version='9.30',profile_api=True,history_api=True,profile_route='/api/v930/profile',history_route='/api/v930/listening-history')
+@app.after_request
+def no_cache(response):
+ response.headers['Cache-Control']='no-store'
+ return response
 from contextlib import contextmanager
 DB=os.environ['DATABASE_URL']
 class Row(dict):
@@ -328,17 +333,20 @@ def clean_history(items):
   out.append(dict(song=song,artist=artist,time=t))
  return out
 
+@app.post('/api/v930/listening-history')
 @app.post('/listening-history')
 def listening_history():
  from psycopg.types.json import Jsonb
  import math
  request.max_content_length=8000000
- d=request.get_json();device=str(d.get('device',''))
+ d=request.get_json();
+ if not isinstance(d,dict):abort(400,description='Invalid history payload.')
+ device=str(d.get('device',''))
  if not re.fullmatch('[a-f0-9]{32}',device):abort(400,description='Invalid device identifier.')
  with db() as c:
   n=me(c)
   if d.get('share') is not True:
-   c.execute('DELETE FROM listening_snapshots WHERE name=? AND device=?',(n,device));return jsonify(ok=True)
+   c.execute('DELETE FROM listening_snapshots WHERE name=? AND device=?',(n,device));return jsonify(ok=True,version='9.30',history_shared=False)
   c.execute('SELECT name FROM users WHERE name=? FOR UPDATE',(n,))
   if not c.execute('SELECT 1 FROM listening_snapshots WHERE name=? AND device=?',(n,device)).fetchone() and c.execute('SELECT count(*) FROM listening_snapshots WHERE name=?',(n,)).fetchone()[0]>=8:abort(400,description='Listening history device limit reached.')
   h=clean_history(d.get('history'))
@@ -346,8 +354,9 @@ def listening_history():
   except (ValueError,TypeError,OverflowError):abort(400,description='Invalid listening totals.')
   if not math.isfinite(seconds):abort(400,description='Invalid listening totals.')
   c.execute('INSERT INTO listening_snapshots(name,device,history,seconds,sessions) VALUES(?,?,?,?,?) ON CONFLICT(name,device) DO UPDATE SET history=EXCLUDED.history,seconds=EXCLUDED.seconds,sessions=EXCLUDED.sessions',(n,device,Jsonb(h),max(0,min(seconds,3155760000)),max(0,min(sessions,10000000))))
- return jsonify(ok=True)
+ return jsonify(ok=True,version='9.30',history_shared=True,stored_plays=len(h))
 
+@app.get('/api/v930/profile')
 @app.get('/profile')
 def shared_profile():
  from collections import Counter
@@ -358,7 +367,7 @@ def shared_profile():
   unique={ (x['song'],x['artist'],x['time']):x for r in rows for x in clean_history(r['history']) }
   h=sorted(unique.values(),key=lambda x:x['time']);counts=Counter((x['song'],x['artist']) for x in h)
   friends=c.execute('SELECT count(*) FROM friends WHERE accepted=1 AND (a=? OR b=?)',(n,n)).fetchone()[0]
-  return jsonify(dict(public(u),history_shared=bool(rows),songs_played=len(h),seconds=sum(r['seconds'] for r in rows),sessions=sum(r['sessions'] for r in rows),friends=friends,top=[dict(song=k[0],artist=k[1],plays=v) for k,v in counts.most_common(10)],recent=h[-10:][::-1]))
+  return jsonify(dict(public(u),profile_api='9.30',history_shared=bool(rows),songs_played=len(h),seconds=sum(r['seconds'] for r in rows),sessions=sum(r['sessions'] for r in rows),friends=friends,top=[dict(song=k[0],artist=k[1],plays=v) for k,v in counts.most_common(10)],recent=h[-10:][::-1]))
 
 if __name__=='__main__':
  import threading
